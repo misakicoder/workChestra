@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import json
+import secrets
 import sqlite3
 import traceback
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Iterator
 
@@ -26,7 +27,14 @@ from workchestra.core.models import (
     TraceEvent,
     utc_now,
     UserInstruction,
+    WorkerRecord,
+    ErrorClassification,
+    TaskRunStatus,
 )
+
+
+class StaleExecutionError(RuntimeError):
+    """Raised when an expired or superseded attempt tries to mutate state."""
 
 
 class SQLiteTaskRepository:
@@ -75,6 +83,7 @@ class SQLiteTaskRepository:
                     workspace_path TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
+                    next_attempt_at TEXT,
                     PRIMARY KEY (run_id, id)
                 );
                 CREATE TABLE IF NOT EXISTS task_runs (
@@ -90,7 +99,19 @@ class SQLiteTaskRepository:
                     error_message TEXT,
                     tool_output TEXT,
                     stack_trace TEXT,
+                    worker_id TEXT,
+                    lease_token TEXT,
+                    lease_expires_at TEXT,
+                    last_heartbeat_at TEXT,
+                    last_progress_at TEXT,
+                    current_operation TEXT,
+                    operation_deadline TEXT,
+                    error_classification TEXT,
                     FOREIGN KEY (run_id, task_id) REFERENCES tasks(run_id, id)
+                );
+                CREATE TABLE IF NOT EXISTS workers (
+                    id TEXT PRIMARY KEY,
+                    last_heartbeat_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS trace_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -180,6 +201,28 @@ class SQLiteTaskRepository:
                 );
                 """
             )
+            self._migrate_runtime_schema(db)
+
+    @staticmethod
+    def _migrate_runtime_schema(db: sqlite3.Connection) -> None:
+        """Add lease columns to databases created by pre-lease releases."""
+        task_columns = {row[1] for row in db.execute("PRAGMA table_info(tasks)")}
+        if "next_attempt_at" not in task_columns:
+            db.execute("ALTER TABLE tasks ADD COLUMN next_attempt_at TEXT")
+        run_columns = {row[1] for row in db.execute("PRAGMA table_info(task_runs)")}
+        additions = {
+            "worker_id": "TEXT",
+            "lease_token": "TEXT",
+            "lease_expires_at": "TEXT",
+            "last_heartbeat_at": "TEXT",
+            "last_progress_at": "TEXT",
+            "current_operation": "TEXT",
+            "operation_deadline": "TEXT",
+            "error_classification": "TEXT",
+        }
+        for name, sql_type in additions.items():
+            if name not in run_columns:
+                db.execute(f"ALTER TABLE task_runs ADD COLUMN {name} {sql_type}")
 
     def create_run(self, run_id: str, objective: str, plan: Plan) -> None:
         now = utc_now().isoformat()
@@ -191,7 +234,11 @@ class SQLiteTaskRepository:
             for item in plan.tasks:
                 workspace = f".workchestra/runs/{run_id}/tasks/{item.id}"
                 db.execute(
-                    """INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    """INSERT INTO tasks
+                       (run_id, id, title, objective, assignee, dependencies, status,
+                        retry_count, max_retries, expected_output, workspace_path,
+                        created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         run_id, item.id, item.title, item.objective, item.assignee,
                         json.dumps(item.dependencies), TaskStatus.TODO, 0,
@@ -258,14 +305,25 @@ class SQLiteTaskRepository:
                 self._checkpoint(db, run_id, task_id, TaskStatus.READY, "DEPENDENCIES_SATISFIED")
             return cursor.rowcount == 1
 
-    def claim(self, run_id: str, task_id: str) -> TaskRun | None:
-        now = utc_now().isoformat()
+    def claim(
+        self,
+        run_id: str,
+        task_id: str,
+        *,
+        worker_id: str = "anonymous",
+        lease_seconds: float = 60.0,
+    ) -> TaskRun | None:
+        now_dt = utc_now()
+        now = now_dt.isoformat()
+        lease_token = secrets.token_urlsafe(32)
+        lease_expires_at = now_dt + timedelta(seconds=lease_seconds)
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             cursor = db.execute(
                 """UPDATE tasks SET status = ?, updated_at = ?
-                   WHERE run_id = ? AND id = ? AND status = ?""",
-                (TaskStatus.RUNNING, now, run_id, task_id, TaskStatus.READY),
+                   WHERE run_id = ? AND id = ? AND status = ?
+                     AND (next_attempt_at IS NULL OR next_attempt_at <= ?)""",
+                (TaskStatus.RUNNING, now, run_id, task_id, TaskStatus.READY, now),
             )
             if cursor.rowcount != 1:
                 return None
@@ -277,9 +335,14 @@ class SQLiteTaskRepository:
             attempt = int(row["last_attempt"]) + 1
             cursor = db.execute(
                 """INSERT INTO task_runs
-                   (run_id, task_id, attempt, status, started_at)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (run_id, task_id, attempt, TaskStatus.RUNNING, now),
+                   (run_id, task_id, attempt, status, started_at, worker_id,
+                    lease_token, lease_expires_at, last_heartbeat_at,
+                    last_progress_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    run_id, task_id, attempt, TaskRunStatus.RUNNING, now,
+                    worker_id, lease_token, lease_expires_at.isoformat(), now, now,
+                ),
             )
             self._trace(db, run_id, "TASK_RUNNING", task_id, f"Task {task_id} claimed (attempt {attempt})")
             self._checkpoint(
@@ -289,16 +352,26 @@ class SQLiteTaskRepository:
             return TaskRun(
                 id=cursor.lastrowid, run_id=run_id, task_id=task_id,
                 attempt=attempt, status=TaskStatus.RUNNING,
-                started_at=datetime.fromisoformat(now),
+                started_at=now_dt, worker_id=worker_id, lease_token=lease_token,
+                lease_expires_at=lease_expires_at, last_heartbeat_at=now_dt,
+                last_progress_at=now_dt,
             )
 
     def succeed(self, task_run: TaskRun, output: str) -> None:
         now = utc_now().isoformat()
         with self._connection() as db:
-            db.execute(
-                "UPDATE task_runs SET status = ?, ended_at = ?, output = ? WHERE id = ?",
-                (TaskStatus.SUCCEEDED, now, output, task_run.id),
+            db.execute("BEGIN IMMEDIATE")
+            execution = db.execute(
+                """UPDATE task_runs SET status = ?, ended_at = ?, output = ?
+                   WHERE id = ? AND lease_token = ? AND status = ?
+                     AND lease_expires_at > ?""",
+                (
+                    TaskRunStatus.SUCCEEDED, now, output, task_run.id,
+                    task_run.lease_token, TaskRunStatus.RUNNING, now,
+                ),
             )
+            if execution.rowcount != 1:
+                raise StaleExecutionError("execution lease is no longer valid")
             cursor = db.execute(
                 """UPDATE tasks SET status = ?, updated_at = ?
                    WHERE run_id = ? AND id = ? AND status = ?""",
@@ -312,15 +385,32 @@ class SQLiteTaskRepository:
                 "TASK_COMPLETED", {"attempt": task_run.attempt},
             )
 
-    def fail(self, task_run: TaskRun, error: BaseException) -> TaskStatus:
-        now = utc_now().isoformat()
+    def fail(
+        self,
+        task_run: TaskRun,
+        error: BaseException,
+        *,
+        classification: ErrorClassification = ErrorClassification.TRANSIENT,
+        retry_delay_seconds: float = 0.0,
+    ) -> TaskStatus:
+        now_dt = utc_now()
+        now = now_dt.isoformat()
         stack = "".join(traceback.format_exception(type(error), error, error.__traceback__))
         with self._connection() as db:
-            db.execute(
+            db.execute("BEGIN IMMEDIATE")
+            execution = db.execute(
                 """UPDATE task_runs SET status = ?, ended_at = ?, error_type = ?,
-                   error_message = ?, stack_trace = ? WHERE id = ?""",
-                (TaskStatus.FAILED, now, type(error).__name__, str(error), stack, task_run.id),
+                   error_message = ?, stack_trace = ?, error_classification = ?
+                   WHERE id = ? AND lease_token = ? AND status = ?
+                     AND lease_expires_at > ?""",
+                (
+                    TaskRunStatus.FAILED, now, type(error).__name__, str(error), stack,
+                    classification, task_run.id, task_run.lease_token,
+                    TaskRunStatus.RUNNING, now,
+                ),
             )
+            if execution.rowcount != 1:
+                raise StaleExecutionError("execution lease is no longer current")
             row = db.execute(
                 """SELECT retry_count, max_retries FROM tasks
                    WHERE run_id = ? AND id = ? AND status = ?""",
@@ -329,24 +419,43 @@ class SQLiteTaskRepository:
             if row is None:
                 raise RuntimeError("invalid RUNNING -> failure transition")
             retry_count = int(row["retry_count"])
-            if retry_count < int(row["max_retries"]):
+            if (
+                classification is ErrorClassification.TRANSIENT
+                and retry_count < int(row["max_retries"])
+            ):
                 status = TaskStatus.READY
                 retry_count += 1
+                next_attempt_at = (
+                    now_dt + timedelta(seconds=max(0.0, retry_delay_seconds))
+                ).isoformat()
                 event_type = "TASK_RETRY"
                 message = f"Task {task_run.task_id} scheduled for retry {retry_count}"
             else:
                 status = TaskStatus.FAILED
+                next_attempt_at = None
                 event_type = "TASK_FAILED"
-                message = f"Task {task_run.task_id} exhausted retries: {error}"
+                reason = (
+                    "permanent error" if classification is ErrorClassification.PERMANENT
+                    else "exhausted retries"
+                )
+                message = f"Task {task_run.task_id} {reason}: {error}"
             db.execute(
-                """UPDATE tasks SET status = ?, retry_count = ?, updated_at = ?
+                """UPDATE tasks SET status = ?, retry_count = ?, updated_at = ?,
+                   next_attempt_at = ?
                    WHERE run_id = ? AND id = ?""",
-                (status, retry_count, now, task_run.run_id, task_run.task_id),
+                (
+                    status, retry_count, now, next_attempt_at,
+                    task_run.run_id, task_run.task_id,
+                ),
             )
             self._trace(db, task_run.run_id, event_type, task_run.task_id, message)
             self._checkpoint(
                 db, task_run.run_id, task_run.task_id, status, event_type,
-                {"attempt": task_run.attempt, "error_type": type(error).__name__},
+                {
+                    "attempt": task_run.attempt,
+                    "error_type": type(error).__name__,
+                    "classification": classification,
+                },
             )
             return status
 
@@ -357,12 +466,14 @@ class SQLiteTaskRepository:
             db.execute("BEGIN IMMEDIATE")
             db.execute(
                 """UPDATE task_runs SET status = ?, ended_at = ?, error_type = ?,
-                   error_message = ? WHERE id = ? AND status = ?""",
+                   error_message = ? WHERE id = ? AND lease_token = ? AND status = ?""",
                 (
-                    TaskStatus.FAILED, now, "CancelledExecution", reason,
-                    task_run.id, TaskStatus.RUNNING,
+                    TaskRunStatus.ABANDONED, now, "CancelledExecution", reason,
+                    task_run.id, task_run.lease_token, TaskRunStatus.RUNNING,
                 ),
             )
+            if db.execute("SELECT changes()").fetchone()[0] != 1:
+                return
             cursor = db.execute(
                 """UPDATE tasks SET status = ?, updated_at = ?
                    WHERE run_id = ? AND id = ? AND status = ?""",
@@ -420,51 +531,192 @@ class SQLiteTaskRepository:
             rows = db.execute(query, params).fetchall()
         return [self._task_run_from_row(row) for row in rows]
 
-    def recover_abandoned(self, run_id: str) -> list[str]:
-        """Convert crash-left RUNNING tasks to READY without consuming a retry."""
-        now = utc_now().isoformat()
+    def register_worker(self, worker_id: str) -> WorkerRecord:
+        now = utc_now()
+        with self._connection() as db:
+            db.execute(
+                """INSERT INTO workers (id, last_heartbeat_at) VALUES (?, ?)
+                   ON CONFLICT(id) DO UPDATE SET last_heartbeat_at=excluded.last_heartbeat_at""",
+                (worker_id, now.isoformat()),
+            )
+        return WorkerRecord(id=worker_id, last_heartbeat_at=now)
+
+    def heartbeat_worker(self, worker_id: str) -> bool:
+        with self._connection() as db:
+            return db.execute(
+                "UPDATE workers SET last_heartbeat_at = ? WHERE id = ?",
+                (utc_now().isoformat(), worker_id),
+            ).rowcount == 1
+
+    def renew_lease(self, task_run: TaskRun, lease_seconds: float) -> bool:
+        now = utc_now()
+        expires = now + timedelta(seconds=lease_seconds)
+        with self._connection() as db:
+            changed = db.execute(
+                """UPDATE task_runs SET lease_expires_at = ?, last_heartbeat_at = ?
+                   WHERE id = ? AND lease_token = ? AND status = ?
+                     AND lease_expires_at > ?""",
+                (
+                    expires.isoformat(), now.isoformat(), task_run.id,
+                    task_run.lease_token, TaskRunStatus.RUNNING, now.isoformat(),
+                ),
+            ).rowcount == 1
+        if changed:
+            task_run.lease_expires_at = expires
+            task_run.last_heartbeat_at = now
+        return changed
+
+    def report_progress(
+        self,
+        task_run: TaskRun,
+        *,
+        operation: str | None = None,
+        operation_deadline: datetime | None = None,
+    ) -> bool:
+        now = utc_now()
+        with self._connection() as db:
+            changed = db.execute(
+                """UPDATE task_runs SET last_progress_at = ?, current_operation = ?,
+                   operation_deadline = ?
+                   WHERE id = ? AND lease_token = ? AND status = ?
+                     AND lease_expires_at > ?""",
+                (
+                    now.isoformat(), operation,
+                    operation_deadline.isoformat() if operation_deadline else None,
+                    task_run.id, task_run.lease_token, TaskRunStatus.RUNNING,
+                    now.isoformat(),
+                ),
+            ).rowcount == 1
+        if changed:
+            task_run.last_progress_at = now
+            task_run.current_operation = operation
+            task_run.operation_deadline = operation_deadline
+        return changed
+
+    def reap_stale_executions(
+        self,
+        run_id: str,
+        *,
+        worker_timeout_seconds: float,
+        progress_timeout_seconds: float,
+        charge_retry: bool = True,
+    ) -> list[str]:
+        now_dt = utc_now()
+        now = now_dt.isoformat()
+        worker_cutoff = (now_dt - timedelta(seconds=worker_timeout_seconds)).isoformat()
+        progress_cutoff = (now_dt - timedelta(seconds=progress_timeout_seconds)).isoformat()
         abandoned: list[str] = []
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                """SELECT tr.id AS task_run_id, tr.task_id, tr.attempt,
+                          t.retry_count, t.max_retries,
+                          CASE
+                            WHEN tr.lease_expires_at IS NULL OR tr.lease_expires_at <= ?
+                              THEN 'LEASE_EXPIRED'
+                            WHEN w.id IS NULL OR w.last_heartbeat_at <= ?
+                              THEN 'WORKER_LOST'
+                            WHEN tr.operation_deadline IS NOT NULL
+                                 AND tr.operation_deadline <= ?
+                              THEN 'OPERATION_TIMEOUT'
+                            WHEN tr.operation_deadline IS NULL
+                                 AND tr.last_progress_at <= ?
+                              THEN 'AGENT_STALLED'
+                          END AS reason
+                   FROM task_runs tr
+                   JOIN tasks t ON t.run_id = tr.run_id AND t.id = tr.task_id
+                   LEFT JOIN workers w ON w.id = tr.worker_id
+                   WHERE tr.run_id = ? AND tr.status = ? AND t.status = ?
+                     AND (
+                       tr.lease_expires_at IS NULL OR tr.lease_expires_at <= ?
+                       OR w.id IS NULL OR w.last_heartbeat_at <= ?
+                       OR (tr.operation_deadline IS NOT NULL AND tr.operation_deadline <= ?)
+                       OR (tr.operation_deadline IS NULL AND tr.last_progress_at <= ?)
+                     )
+                   ORDER BY tr.id""",
+                (
+                    now, worker_cutoff, now, progress_cutoff, run_id,
+                    TaskRunStatus.RUNNING, TaskStatus.RUNNING,
+                    now, worker_cutoff, now, progress_cutoff,
+                ),
+            ).fetchall()
+            for row in rows:
+                reason = row["reason"]
+                changed = db.execute(
+                    """UPDATE task_runs SET status = ?, ended_at = ?, error_type = ?,
+                       error_message = ? WHERE id = ? AND status = ?""",
+                    (
+                        TaskRunStatus.ABANDONED, now, reason,
+                        f"Execution abandoned: {reason}", row["task_run_id"],
+                        TaskRunStatus.RUNNING,
+                    ),
+                ).rowcount
+                if changed != 1:
+                    continue
+                retry_count = int(row["retry_count"])
+                if charge_retry:
+                    retry_count += 1
+                task_status = (
+                    TaskStatus.READY
+                    if not charge_retry or retry_count <= int(row["max_retries"])
+                    else TaskStatus.FAILED
+                )
+                db.execute(
+                    """UPDATE tasks SET status = ?, retry_count = ?, updated_at = ?,
+                       next_attempt_at = NULL
+                       WHERE run_id = ? AND id = ? AND status = ?""",
+                    (
+                        task_status, retry_count, now, run_id, row["task_id"],
+                        TaskStatus.RUNNING,
+                    ),
+                )
+                abandoned.append(row["task_id"])
+                self._trace(
+                    db, run_id, "TASK_ABANDONED", row["task_id"],
+                    f"Execution attempt {row['attempt']} abandoned: {reason}",
+                    {"attempt": row["attempt"], "reason": reason},
+                )
+                self._checkpoint(
+                    db, run_id, row["task_id"], task_status, reason,
+                    {"attempt": row["attempt"]},
+                )
+        return abandoned
+
+    def recover_abandoned(self, run_id: str) -> list[str]:
+        """Recover only executions whose lease/worker ownership is demonstrably stale."""
+        abandoned = self.reap_stale_executions(
+            run_id, worker_timeout_seconds=60.0, progress_timeout_seconds=86400.0,
+            charge_retry=False,
+        )
+        now = utc_now().isoformat()
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             run = db.execute("SELECT status FROM runs WHERE id = ?", (run_id,)).fetchone()
             if run is None:
                 raise KeyError(f"unknown run {run_id!r}")
             if RunStatus(run["status"]) in {RunStatus.SUCCEEDED, RunStatus.CANCELLED}:
-                return abandoned
-            rows = db.execute(
-                "SELECT id FROM tasks WHERE run_id = ? AND status = ? ORDER BY id",
-                (run_id, TaskStatus.RUNNING),
-            ).fetchall()
-            for row in rows:
-                task_id = row["id"]
-                abandoned.append(task_id)
+                return []
+            for task_id in abandoned:
                 db.execute(
-                    """UPDATE task_runs SET status = ?, ended_at = ?, error_type = ?,
-                       error_message = ? WHERE run_id = ? AND task_id = ? AND status = ?""",
+                    """UPDATE task_runs SET error_type = ?,
+                       error_message = ?
+                       WHERE run_id = ? AND task_id = ? AND status = ?""",
                     (
-                        TaskStatus.FAILED, now, "AbandonedExecution",
-                        "Process exited while task was RUNNING", run_id, task_id,
-                        TaskStatus.RUNNING,
+                        "AbandonedExecution", "Process exited or lease ownership was lost",
+                        run_id, task_id, TaskRunStatus.ABANDONED,
                     ),
                 )
-                db.execute(
-                    "UPDATE tasks SET status = ?, updated_at = ? WHERE run_id = ? AND id = ?",
-                    (TaskStatus.READY, now, run_id, task_id),
-                )
-                self._trace(
-                    db, run_id, "TASK_RECOVERED", task_id,
-                    f"Abandoned task {task_id} restored to READY",
-                )
-                self._checkpoint(
-                    db, run_id, task_id, TaskStatus.READY, "ABANDONED_EXECUTION_RECOVERED"
-                )
+                self._trace(db, run_id, "TASK_RECOVERED", task_id,
+                            f"Abandoned task {task_id} restored to READY")
+                self._checkpoint(db, run_id, task_id, TaskStatus.READY,
+                                 "ABANDONED_EXECUTION_RECOVERED")
             db.execute(
                 "UPDATE runs SET status = ?, updated_at = ? WHERE id = ?",
                 (RunStatus.PENDING, now, run_id),
             )
             self._trace(
                 db, run_id, "RECOVERY_PREPARED", None,
-                f"Recovery prepared; {len(abandoned)} abandoned task(s)",
+                f"Recovery prepared; {len(abandoned)} stale task(s)",
             )
             self._checkpoint(
                 db, run_id, None, RunStatus.PENDING, "RECOVERY_PREPARED",
@@ -497,6 +749,21 @@ class SQLiteTaskRepository:
                 f"Artifact registered: {artifact.name}", {"artifact_id": saved.id},
             )
         return saved
+
+    def assert_can_publish(self, task_run: TaskRun) -> None:
+        with self._connection() as db:
+            row = db.execute(
+                """SELECT 1 FROM task_runs tr
+                   JOIN tasks t ON t.run_id = tr.run_id AND t.id = tr.task_id
+                   WHERE tr.id = ? AND tr.lease_token = ? AND tr.status = ?
+                     AND t.status = ? AND tr.run_id = ? AND tr.task_id = ?""",
+                (
+                    task_run.id, task_run.lease_token, TaskRunStatus.SUCCEEDED,
+                    TaskStatus.SUCCEEDED, task_run.run_id, task_run.task_id,
+                ),
+            ).fetchone()
+        if row is None:
+            raise StaleExecutionError("execution is not authorized to publish artifacts")
 
     def list_artifacts(self, run_id: str, task_id: str | None = None) -> list[Artifact]:
         query = "SELECT * FROM artifacts WHERE run_id = ?"
@@ -717,7 +984,11 @@ class SQLiteTaskRepository:
                 if item.id in new_ids:
                     workspace = f".workchestra/runs/{run_id}/tasks/{item.id}"
                     db.execute(
-                        """INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        """INSERT INTO tasks
+                           (run_id, id, title, objective, assignee, dependencies,
+                            status, retry_count, max_retries, expected_output,
+                            workspace_path, created_at, updated_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         (
                             run_id, item.id, item.title, item.objective, item.assignee,
                             json.dumps(item.dependencies), TaskStatus.TODO, 0,
@@ -737,7 +1008,8 @@ class SQLiteTaskRepository:
                     )
             for task_id in reset_ids:
                 db.execute(
-                    """UPDATE tasks SET status = ?, updated_at = ?
+                    """UPDATE tasks SET status = ?, retry_count = 0,
+                       next_attempt_at = NULL, updated_at = ?
                        WHERE run_id = ? AND id = ? AND status IN (?, ?, ?, ?)""",
                     (
                         TaskStatus.TODO, now, run_id, task_id, TaskStatus.TODO,
@@ -819,6 +1091,10 @@ class SQLiteTaskRepository:
             expected_output=row["expected_output"], workspace_path=row["workspace_path"],
             created_at=datetime.fromisoformat(row["created_at"]),
             updated_at=datetime.fromisoformat(row["updated_at"]),
+            next_attempt_at=(
+                datetime.fromisoformat(row["next_attempt_at"])
+                if row["next_attempt_at"] else None
+            ),
         )
 
     @staticmethod
@@ -831,6 +1107,29 @@ class SQLiteTaskRepository:
             output=row["output"], error_type=row["error_type"],
             error_message=row["error_message"], tool_output=row["tool_output"],
             stack_trace=row["stack_trace"],
+            worker_id=row["worker_id"] or "legacy",
+            lease_token=row["lease_token"] or "",
+            lease_expires_at=(
+                datetime.fromisoformat(row["lease_expires_at"])
+                if row["lease_expires_at"] else datetime.fromisoformat(row["started_at"])
+            ),
+            last_heartbeat_at=(
+                datetime.fromisoformat(row["last_heartbeat_at"])
+                if row["last_heartbeat_at"] else datetime.fromisoformat(row["started_at"])
+            ),
+            last_progress_at=(
+                datetime.fromisoformat(row["last_progress_at"])
+                if row["last_progress_at"] else datetime.fromisoformat(row["started_at"])
+            ),
+            current_operation=row["current_operation"],
+            operation_deadline=(
+                datetime.fromisoformat(row["operation_deadline"])
+                if row["operation_deadline"] else None
+            ),
+            error_classification=(
+                ErrorClassification(row["error_classification"])
+                if row["error_classification"] else None
+            ),
         )
 
     @staticmethod

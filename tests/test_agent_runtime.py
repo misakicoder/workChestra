@@ -62,6 +62,41 @@ def test_react_loop_executes_tool_then_returns_final_result() -> None:
     assert '"result": 5' in tool_message.content
 
 
+def test_runtime_reports_llm_and_tool_progress_with_deadlines() -> None:
+    class ProgressContext:
+        def __init__(self) -> None:
+            self.events = []
+
+        def progress(self, operation=None, *, timeout_seconds=None):
+            self.events.append((operation, timeout_seconds))
+            return True
+
+        def operation_finished(self):
+            self.events.append((None, None))
+            return True
+
+    provider = MockLLMProvider([
+        LLMResponse(tool_calls=[
+            ToolCall(id="call_1", name="add", arguments={"a": 2, "b": 3})
+        ]),
+        LLMResponse(content="done"),
+    ])
+    runtime = AgentRuntime(
+        provider, profile_registry(["add"]), ToolRegistry([add_tool()]),
+        llm_operation_timeout=30,
+        tool_operation_timeout=90,
+    )
+    context = ProgressContext()
+
+    asyncio.run(runtime.execute(task(), 1, context))
+
+    assert context.events == [
+        ("llm.tool_call", 30), (None, None),
+        ("tool:add", 90), (None, None),
+        ("llm.tool_call", 30), (None, None),
+    ]
+
+
 def test_tool_permission_error_is_returned_as_observation() -> None:
     provider = MockLLMProvider([
         LLMResponse(tool_calls=[ToolCall(id="call_1", name="add", arguments={"a": 1, "b": 2})]),

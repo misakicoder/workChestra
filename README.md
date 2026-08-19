@@ -44,14 +44,16 @@ flowchart TD
 - `Plan` / `TaskPlan`：Planner 的 Pydantic 
 - v2 结构化输出边界。
 - `Task`：持久任务，状态为 `TODO → READY → RUNNING → SUCCEEDED/FAILED`。
-- `TaskRun`：每次尝试的独立记录，保存 attempt、错误类型、消息和堆栈。
+- `TaskRun`：每次尝试的独立记录，保存 attempt、Worker、lease token、lease expiration、heartbeat、progress、operation deadline 和错误信息。
 - `TraceEvent`：记录计划、状态迁移、重试与最终运行状态。
 
 DAG 在任何任务执行前依次完成引用校验、Kahn 拓扑环检测和依赖校验。增量添加依赖通过 `TaskDAG.with_dependency()` 构造并验证新图；如果形成环，原图不变。
 
-Dispatcher 是完成事件驱动的。它等待任意运行任务完成，立即持久化结果、重新计算 `READY` 节点并调度，不会等待同批其他分支。`READY → RUNNING` 使用 SQLite 事务和带状态条件的 `UPDATE` 原子 claim，避免重复执行。
+Dispatcher 是完成事件驱动的。它等待任意运行任务完成，立即持久化结果、重新计算 `READY` 节点并调度，不会等待同批其他分支。`READY → RUNNING` 使用 SQLite 事务和带状态条件的 `UPDATE` 原子 claim，避免重复执行。claim 同时创建 TaskRun attempt 与随机 lease token；只有当前有效 token 才能续租、报告进度或提交结果，过期 attempt 会被 fencing，不能发布 Artifact 或覆盖新结果。
 
-失败任务在 `max_retries` 范围内回到 `READY`；耗尽后转为 `FAILED`，所有下游依赖递归转为 `BLOCKED`。这些语义由 Runtime 决定，不由 Worker 自行声明。
+Worker heartbeat 与 TaskRun progress 分开判断：heartbeat 超时表示 Worker Lost，lease 到期表示 execution ownership 失效，operation deadline 到期表示当前操作超时，没有 operation deadline 且长期无 progress 表示 Agent Stalled。支持 ExecutionContext 的 Worker 可在 LLM、Tool、Artifact 或 step 边界调用 `progress()`，并为合法长操作声明独立 timeout。
+
+瞬时错误在 `max_retries` 范围内按指数退避回到 `READY`；参数、类型和权限错误被分类为 permanent，直接失败。重试预算耗尽后 Task 转为 `FAILED`，所有强依赖下游递归转为 `BLOCKED`。这些语义由 Runtime 决定，不由 Worker 自行声明。
 
 ## LeadAgent and Worker Agents
 
@@ -149,11 +151,11 @@ Task 的 READY、RUNNING、SUCCEEDED、FAILED、BLOCKED、重试、取消和恢�
 
 ```text
 SUCCEEDED ───────────────→ 跳过
-RUNNING after hard crash → 旧 TaskRun 标记 AbandonedExecution → READY → 新 attempt
+lease/worker/progress timeout → 旧 TaskRun 标记 ABANDONED → READY/FAILED
 READY / eligible TODO ───→ 继续调度
 ```
 
-恢复时从持久化 Task 重建 Plan，并再次执行完整 DAG 校验。abandoned execution 不消耗业务 retry，但新的 TaskRun attempt 会继续递增。协作式 Ctrl+C 会尽量将运行任务直接放回 `READY`、保存 Checkpoint，并打印可复制的 resume 命令。Artifact 和 Handoff 的幂等写入保证“结果文件已写但状态尚未来得及提交”的任务也能安全重跑。
+恢复时从持久化 Task 重建 Plan，并再次执行完整 DAG 校验；只回收 lease 已过期或 Worker 已失联的 execution，不会抢占仍有有效所有权的远端执行。运行期 watchdog 回收会消耗 retry budget，显式进程恢复和协作式 Ctrl+C 不消耗业务 retry，但新的 TaskRun attempt 仍会递增。Dispatcher 先以 fenced 状态提交确认当前 attempt，再允许 Artifact/Handoff 发布，因此恢复后的 stale Worker 无法污染新结果。
 
 ## Trace and replay
 

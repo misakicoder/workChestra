@@ -3,11 +3,12 @@ from __future__ import annotations
 from typing import Protocol
 from uuid import NAMESPACE_URL, uuid5
 
-from workchestra.core.models import Artifact, Handoff, Task, WorkerResult
+from workchestra.core.models import Artifact, Handoff, Task, TaskRun, WorkerResult
 from workchestra.workspace import WorkspaceManager
 
 
 class ArtifactHandoffRepository(Protocol):
+    def assert_can_publish(self, task_run: TaskRun) -> None: ...
     def add_artifact(self, artifact: Artifact) -> Artifact: ...
     def save_handoff(self, handoff: Handoff) -> Handoff: ...
     def list_handoffs(self, run_id: str, to_task: str | None = None) -> list[Handoff]: ...
@@ -23,8 +24,12 @@ class ArtifactManager:
         self.workspace = workspace
 
     def record_result(
-        self, task: Task, result: WorkerResult, dependent_ids: list[str]
+        self, task: Task, result: WorkerResult, dependent_ids: list[str],
+        task_run: TaskRun,
     ) -> Artifact:
+        # Fence before touching the filesystem so a stale Worker cannot overwrite
+        # the artifact produced by a newer attempt.
+        self.repository.assert_can_publish(task_run)
         path = self.workspace.write_task_file(
             task.run_id, task.id, "result.md", result.output
         )

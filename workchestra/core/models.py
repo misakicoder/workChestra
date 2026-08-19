@@ -19,6 +19,21 @@ class TaskStatus(StrEnum):
     FAILED = "FAILED"
     BLOCKED = "BLOCKED"
     CANCELLED = "CANCELLED"
+    # Only TaskRun instances use ABANDONED. It lives here for API compatibility
+    # with earlier releases where logical and execution states shared one enum.
+    ABANDONED = "ABANDONED"
+
+
+class TaskRunStatus(StrEnum):
+    RUNNING = "RUNNING"
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    ABANDONED = "ABANDONED"
+
+
+class ErrorClassification(StrEnum):
+    TRANSIENT = "TRANSIENT"
+    PERMANENT = "PERMANENT"
 
 
 class RunStatus(StrEnum):
@@ -75,6 +90,7 @@ class Task(BaseModel):
     workspace_path: str
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
+    next_attempt_at: datetime | None = None
 
 
 class TaskRun(BaseModel):
@@ -92,6 +108,21 @@ class TaskRun(BaseModel):
     error_message: str | None = None
     tool_output: str | None = None
     stack_trace: str | None = None
+    worker_id: str
+    lease_token: str
+    lease_expires_at: datetime
+    last_heartbeat_at: datetime
+    last_progress_at: datetime
+    current_operation: str | None = None
+    operation_deadline: datetime | None = None
+    error_classification: ErrorClassification | None = None
+
+
+class WorkerRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    last_heartbeat_at: datetime
 
 
 class WorkerResult(BaseModel):

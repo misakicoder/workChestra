@@ -17,6 +17,7 @@ from workchestra.llm.base import LLMProvider
 from workchestra.llm.models import ChatMessage
 from workchestra.skills.runtime import SkillRuntime
 from workchestra.tools.registry import ToolRegistry
+from workchestra.runtime.worker import WorkerExecutionContext
 
 
 class AgentIterationLimitError(RuntimeError):
@@ -59,6 +60,8 @@ class AgentRuntime:
         max_total_tool_calls: int = 16,
         max_observation_characters: int = 8_000,
         max_turn_observation_characters: int = 16_000,
+        llm_operation_timeout: float = 300.0,
+        tool_operation_timeout: float = 1_200.0,
     ) -> None:
         if max_iterations < 1:
             raise ValueError("max_iterations must be at least 1")
@@ -70,6 +73,10 @@ class AgentRuntime:
             raise ValueError("max_observation_characters must be at least 256")
         if max_turn_observation_characters < 256:
             raise ValueError("max_turn_observation_characters must be at least 256")
+        if llm_operation_timeout <= 0:
+            raise ValueError("llm_operation_timeout must be positive")
+        if tool_operation_timeout <= 0:
+            raise ValueError("tool_operation_timeout must be positive")
         self.provider = provider
         self.profiles = profiles
         self.tools = tools
@@ -84,8 +91,15 @@ class AgentRuntime:
         self.max_total_tool_calls = max_total_tool_calls
         self.max_observation_characters = max_observation_characters
         self.max_turn_observation_characters = max_turn_observation_characters
+        self.llm_operation_timeout = llm_operation_timeout
+        self.tool_operation_timeout = tool_operation_timeout
 
-    async def execute(self, task: Task, attempt: int) -> WorkerResult:
+    async def execute(
+        self,
+        task: Task,
+        attempt: int,
+        context: WorkerExecutionContext | None = None,
+    ) -> WorkerResult:
         profile = self.profiles.get(task.assignee)
         definitions = self.tools.definitions(profile.allowed_tools)
         handoff_context = (
@@ -140,12 +154,18 @@ class AgentRuntime:
             messages = self.context_manager.compact(messages)
             started = utc_now()
             try:
+                if context is not None:
+                    context.progress(
+                        "llm.tool_call", timeout_seconds=self.llm_operation_timeout
+                    )
                 available_tools = (
                     definitions if tool_call_count < self.max_total_tool_calls else []
                 )
                 response = await self.provider.tool_call(
                     messages, tools=available_tools
                 )
+                if context is not None:
+                    context.operation_finished()
             except Exception as error:
                 self._record_llm(
                     task, profile.name, messages, None, started, str(error)
@@ -214,6 +234,11 @@ class AgentRuntime:
                     seen_calls.add(signature)
                     executed_calls += 1
                     try:
+                        if context is not None:
+                            context.progress(
+                                f"tool:{call.name}",
+                                timeout_seconds=self.tool_operation_timeout,
+                            )
                         result = await self.tools.execute(
                             call.name,
                             call.arguments,
@@ -234,6 +259,9 @@ class AgentRuntime:
                             },
                             ensure_ascii=False,
                         )
+                    finally:
+                        if context is not None:
+                            context.operation_finished()
                 remaining = max(
                     0,
                     self.max_turn_observation_characters

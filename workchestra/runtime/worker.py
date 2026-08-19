@@ -8,8 +8,21 @@ from typing import Protocol
 from workchestra.core.models import Task, WorkerResult
 
 
+class WorkerExecutionContext(Protocol):
+    def progress(
+        self, operation: str | None = None, *, timeout_seconds: float | None = None
+    ) -> bool: ...
+
+    def operation_finished(self) -> bool: ...
+
+
 class Worker(Protocol):
-    async def execute(self, task: Task, attempt: int) -> WorkerResult: ...
+    async def execute(
+        self,
+        task: Task,
+        attempt: int,
+        context: WorkerExecutionContext | None = None,
+    ) -> WorkerResult: ...
 
 
 class MockWorker:
