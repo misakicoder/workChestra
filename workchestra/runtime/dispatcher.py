@@ -11,6 +11,7 @@ from workchestra.core.models import (
     ErrorClassification,
     Plan,
     RunStatus,
+    SkillInvocationStatus,
     Task,
     TaskRun,
     TaskStatus,
@@ -212,8 +213,16 @@ class Dispatcher:
                 self.result_recorder.record_result(
                     task, result, dependent_ids, task_run
                 )
+            await self._notify_task_finished(
+                task, task_run, status=SkillInvocationStatus.SUCCEEDED,
+                output=result.output,
+            )
         except asyncio.CancelledError:
             self.repository.abandon(task_run, "execution cancelled")
+            await self._notify_task_finished(
+                task, task_run, status=SkillInvocationStatus.CANCELLED,
+                error=asyncio.CancelledError("execution cancelled"),
+            )
             return
         except StaleExecutionError:
             # The watchdog already revoked this attempt; stale output is discarded.
@@ -229,8 +238,34 @@ class Dispatcher:
                     task_run, error, classification=classification,
                     retry_delay_seconds=retry_delay,
                 )
+                await self._notify_task_finished(
+                    task, task_run, status=SkillInvocationStatus.FAILED,
+                    error=error,
+                )
             except StaleExecutionError:
                 return
+
+    async def _notify_task_finished(
+        self,
+        task: Task,
+        task_run: TaskRun,
+        *,
+        status: SkillInvocationStatus,
+        output: str | None = None,
+        error: BaseException | None = None,
+    ) -> None:
+        callback = getattr(self.worker, "task_finished", None)
+        if callback is None:
+            return
+        try:
+            result = callback(
+                task, task_run, status=status, output=output, error=error
+            )
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            # Skill evolution and other observers are side-channel capabilities.
+            pass
 
     @staticmethod
     def _cancel_execution(

@@ -8,6 +8,8 @@ from workchestra.context import ShortTermContextManager
 from workchestra.core.models import (
     LLMCallTrace,
     Task,
+    SkillInvocationStatus,
+    TaskRun,
     ToolExecutionContext,
     WorkerResult,
     UserInstruction,
@@ -44,6 +46,13 @@ class InstructionReader(Protocol):
     def list_instructions(self) -> list[UserInstruction]: ...
 
 
+class SkillTaskObserver(Protocol):
+    async def on_task_finished(
+        self, task: Task, task_run: TaskRun, *, status: SkillInvocationStatus,
+        output: str | None = None, error: BaseException | None = None,
+    ) -> None: ...
+
+
 class AgentRuntime:
     """Shared ReAct-style worker runtime configured through AgentProfile."""
 
@@ -60,6 +69,7 @@ class AgentRuntime:
         context_manager: ShortTermContextManager | None = None,
         memory: MemorySearch | None = None,
         instructions: InstructionReader | None = None,
+        skill_evolution: SkillTaskObserver | None = None,
         max_tool_calls_per_turn: int = 4,
         max_total_tool_calls: int = 16,
         max_observation_characters: int = 8_000,
@@ -97,6 +107,7 @@ class AgentRuntime:
         self.context_manager = context_manager or ShortTermContextManager()
         self.memory = memory
         self.instructions = instructions
+        self.skill_evolution = skill_evolution
         self.max_tool_calls_per_turn = max_tool_calls_per_turn
         self.max_total_tool_calls = max_total_tool_calls
         self.max_observation_characters = max_observation_characters
@@ -135,6 +146,16 @@ class AgentRuntime:
             attempt=attempt,
             workspace_path=task.workspace_path,
             allowed_skills=profile.allowed_skills,
+            agent_name=profile.name,
+            task_objective=task.objective,
+            input_context={
+                "task_objective": task.objective,
+                "run_goal": task.objective,
+                "agent_name": profile.name,
+                "handoff_context": handoff_context,
+                "stage_summary": task.expected_output or task.title,
+                "relevant_artifacts": [],
+            },
         )
         messages = [
             ChatMessage(role="system", content=profile.system_prompt),
@@ -371,6 +392,20 @@ class AgentRuntime:
             f"agent {profile.name!r} exceeded {self.max_iterations} working iterations "
             "and did not return content during finalization"
         )
+
+    async def task_finished(
+        self,
+        task: Task,
+        task_run: TaskRun,
+        *,
+        status: SkillInvocationStatus,
+        output: str | None = None,
+        error: BaseException | None = None,
+    ) -> None:
+        if self.skill_evolution is not None:
+            await self.skill_evolution.on_task_finished(
+                task, task_run, status=status, output=output, error=error
+            )
 
     def _available_tools(
         self, definitions, tool_call_count: int, completed_requirements: set[str]

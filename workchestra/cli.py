@@ -25,7 +25,14 @@ from workchestra.memory import KeywordMemoryRetriever
 from workchestra.persistence.sqlite import SQLiteTaskRepository
 from workchestra.sandbox import LocalSandbox, SandboxPolicy
 from workchestra.service import WorkchestraService, demo_plan
-from workchestra.skills import LoadSkillTool, SkillRegistry, SkillRuntime
+from workchestra.skills import (
+    LoadSkillTool,
+    SkillEvolutionManager,
+    SkillEvolutionReviewer,
+    SkillRegistry,
+    SkillRuntime,
+    SkillVersionStore,
+)
 from workchestra.tools.local import local_tools
 from workchestra.tools.registry import ToolRegistry
 
@@ -78,6 +85,7 @@ def _runtime(
     max_iterations: int = 8,
 ) -> AgentRuntime:
     skill_runtime = SkillRuntime(SkillRegistry.discover(BUILTIN_SKILLS))
+    evolution = _skill_evolution(repository, skill_runtime, provider, profiles)
     sandbox = LocalSandbox(SandboxPolicy(
         root=Path.cwd(),
         allowed_commands=["python", "python3", "pytest", "git", "go", "npm"],
@@ -85,7 +93,7 @@ def _runtime(
         max_output_bytes=1_000_000,
     ))
     tools = ToolRegistry(
-        [LoadSkillTool(skill_runtime), *local_tools(sandbox)],
+        [LoadSkillTool(skill_runtime, evolution), *local_tools(sandbox)],
         trace_recorder=repository,
     )
     return AgentRuntime(
@@ -98,6 +106,16 @@ def _runtime(
         max_iterations=max_iterations,
         memory=KeywordMemoryRetriever(repository),
         instructions=repository,
+        skill_evolution=evolution,
+    )
+
+
+def _skill_evolution(repository, skill_runtime, provider, profiles):
+    return SkillEvolutionManager(
+        repository,
+        skill_runtime,
+        SkillEvolutionReviewer(provider, profiles),
+        version_store=SkillVersionStore(DEFAULT_DB.parent / "skill_evolution"),
     )
 
 
@@ -402,6 +420,96 @@ def skill_list() -> None:
     for skill in registry.list():
         table.add_row(skill.name, skill.description, str(skill.path))
     console.print(table)
+
+
+@skill_app.command("stats")
+def skill_stats() -> None:
+    """Show persisted invocation/review counts and the live Skill hash."""
+    repository = _repository()
+    runtime = SkillRuntime(SkillRegistry.discover(BUILTIN_SKILLS))
+    persisted = {row["skill_name"]: row for row in repository.skill_stats()}
+    table = Table(title="Skill evolution stats")
+    table.add_column("Skill")
+    table.add_column("Calls", justify="right")
+    table.add_column("Reviews", justify="right")
+    table.add_column("Current Version")
+    for metadata in runtime.registry.list():
+        row = persisted.get(metadata.name, {})
+        table.add_row(
+            metadata.name,
+            str(row.get("calls", 0)),
+            str(row.get("reviews", 0)),
+            runtime.snapshot(metadata.name).content_hash[:12],
+        )
+    console.print(table)
+
+
+@skill_app.command("history")
+def skill_history(skill_name: str) -> None:
+    """Show review decisions and version transitions for one Skill."""
+    table = Table(title=f"Skill review history · {skill_name}")
+    table.add_column("Batch")
+    table.add_column("Calls")
+    table.add_column("Status")
+    table.add_column("Decision")
+    table.add_column("Old")
+    table.add_column("New")
+    for review in _repository().list_skill_reviews(skill_name):
+        table.add_row(
+            str(review.batch_no),
+            f"{review.from_sequence}-{review.to_sequence}",
+            str(review.status),
+            str(review.decision or "-"),
+            review.base_skill_hash[:12],
+            (review.candidate_skill_hash or "-")[:12],
+        )
+    console.print(table)
+
+
+@skill_app.command("invocations")
+def skill_invocations(skill_name: str) -> None:
+    """Show the persisted execution summary for each invocation."""
+    table = Table(title=f"Skill invocations · {skill_name}")
+    table.add_column("Seq")
+    table.add_column("Run / Task / Attempt")
+    table.add_column("Status")
+    table.add_column("Version")
+    table.add_column("Tools")
+    table.add_column("Duration")
+    for item in _repository().list_skill_invocations(skill_name):
+        summary = item.execution_summary
+        table.add_row(
+            str(item.sequence_no),
+            f"{item.run_id} / {item.task_id} / {item.task_attempt}",
+            str(item.status),
+            item.skill_content_hash[:12],
+            str(summary.get("tool_calls", "-")),
+            f"{summary.get('duration_ms', '-')} ms",
+        )
+    console.print(table)
+
+
+@skill_app.command("review")
+def skill_review(
+    skill_name: str,
+    provider: str = typer.Option("deepseek", "--provider"),
+) -> None:
+    """Retry or process the next complete automatic review batch."""
+    repository = _repository()
+    profiles = builtin_profiles()
+    runtime = SkillRuntime(SkillRegistry.discover(BUILTIN_SKILLS))
+    try:
+        online = _online_provider(provider)
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+    manager = _skill_evolution(repository, runtime, online, profiles)
+    review = asyncio.run(manager.review_now(skill_name))
+    if review is None:
+        console.print("No complete review batch is available.")
+        return
+    console.print(
+        f"Batch {review.batch_no}: {review.status} · {review.decision or '-'}"
+    )
 
 
 @demo_app.command("coding")

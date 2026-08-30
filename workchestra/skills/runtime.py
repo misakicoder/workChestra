@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from typing import Any
+import hashlib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
 
 from workchestra.core.models import ToolExecutionContext
 from workchestra.llm.models import ToolDefinition
@@ -21,10 +24,37 @@ class SkillRuntime:
     def load(self, name: str, allowed_names: list[str]) -> str:
         return self.registry.load(name, allowed_names)
 
+    def snapshot(self, name: str, allowed_names: list[str] | None = None) -> "SkillSnapshot":
+        allowed = allowed_names if allowed_names is not None else [name]
+        content = self.registry.load(name, allowed)
+        return SkillSnapshot(
+            name=name,
+            content=content,
+            content_hash=hashlib.sha256(content.encode("utf-8")).hexdigest(),
+            path=self.registry.metadata(name).path,
+        )
+
+
+@dataclass(frozen=True)
+class SkillSnapshot:
+    name: str
+    content: str
+    content_hash: str
+    path: Path
+
+
+class SkillLoadObserver(Protocol):
+    def on_skill_loaded(
+        self, name: str, snapshot: SkillSnapshot, context: ToolExecutionContext
+    ) -> None: ...
+
 
 class LoadSkillTool(Tool):
-    def __init__(self, runtime: SkillRuntime) -> None:
+    def __init__(
+        self, runtime: SkillRuntime, observer: SkillLoadObserver | None = None
+    ) -> None:
         self.runtime = runtime
+        self.observer = observer
 
     @property
     def definition(self) -> ToolDefinition:
@@ -44,4 +74,12 @@ class LoadSkillTool(Tool):
     ) -> Any:
         if context is None:
             raise RuntimeError("load_skill requires an execution context")
-        return self.runtime.load(str(arguments["name"]), context.allowed_skills)
+        name = str(arguments["name"])
+        snapshot = self.runtime.snapshot(name, context.allowed_skills)
+        if self.observer is not None:
+            try:
+                self.observer.on_skill_loaded(name, snapshot, context)
+            except Exception:
+                # Evolution is deliberately best-effort and must never break load_skill.
+                pass
+        return snapshot.content

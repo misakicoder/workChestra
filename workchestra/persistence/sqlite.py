@@ -19,6 +19,11 @@ from workchestra.core.models import (
     Plan,
     RunRecord,
     RunStatus,
+    SkillInvocation,
+    SkillInvocationStatus,
+    SkillReview,
+    SkillReviewDecision,
+    SkillReviewStatus,
     Task,
     TaskPlan,
     TaskRun,
@@ -198,6 +203,51 @@ class SQLiteTaskRepository:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     content TEXT NOT NULL,
                     created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS skill_invocations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    skill_name TEXT NOT NULL,
+                    skill_version TEXT NOT NULL,
+                    skill_content_hash TEXT NOT NULL,
+                    sequence_no INTEGER NOT NULL,
+                    run_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    task_attempt INTEGER NOT NULL,
+                    agent_name TEXT NOT NULL,
+                    task_objective TEXT NOT NULL,
+                    input_context TEXT NOT NULL,
+                    output TEXT,
+                    status TEXT NOT NULL,
+                    error_type TEXT,
+                    error_message TEXT,
+                    started_at TEXT NOT NULL,
+                    completed_at TEXT,
+                    review_batch INTEGER NOT NULL,
+                    execution_summary TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE (skill_name, sequence_no),
+                    UNIQUE (skill_name, run_id, task_id, task_attempt),
+                    FOREIGN KEY (run_id, task_id) REFERENCES tasks(run_id, id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_skill_invocations_batch
+                    ON skill_invocations(skill_name, review_batch, sequence_no);
+                CREATE TABLE IF NOT EXISTS skill_reviews (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    skill_name TEXT NOT NULL,
+                    batch_no INTEGER NOT NULL,
+                    from_sequence INTEGER NOT NULL,
+                    to_sequence INTEGER NOT NULL,
+                    base_skill_hash TEXT NOT NULL,
+                    base_skill_content TEXT NOT NULL,
+                    review_report TEXT NOT NULL,
+                    decision TEXT,
+                    candidate_skill_content TEXT,
+                    candidate_skill_hash TEXT,
+                    status TEXT NOT NULL,
+                    error_message TEXT,
+                    created_at TEXT NOT NULL,
+                    applied_at TEXT,
+                    UNIQUE (skill_name, batch_no)
                 );
                 """
             )
@@ -901,6 +951,309 @@ class SQLiteTaskRepository:
             ended_at=datetime.fromisoformat(row["ended_at"]), error=row["error"],
         ) for row in rows]
 
+    def create_skill_invocation(
+        self,
+        *,
+        skill_name: str,
+        skill_content_hash: str,
+        run_id: str,
+        task_id: str,
+        task_attempt: int,
+        agent_name: str,
+        task_objective: str,
+        input_context: dict,
+        batch_size: int = 10,
+    ) -> SkillInvocation:
+        """Create one idempotent invocation and allocate a per-skill sequence."""
+        now = utc_now()
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                """SELECT * FROM skill_invocations
+                   WHERE skill_name = ? AND run_id = ? AND task_id = ?
+                     AND task_attempt = ?""",
+                (skill_name, run_id, task_id, task_attempt),
+            ).fetchone()
+            if existing is not None:
+                return self._skill_invocation_from_row(existing)
+            row = db.execute(
+                """SELECT COALESCE(MAX(sequence_no), 0) AS last_sequence
+                   FROM skill_invocations WHERE skill_name = ?""",
+                (skill_name,),
+            ).fetchone()
+            sequence_no = int(row["last_sequence"]) + 1
+            review_batch = (sequence_no - 1) // batch_size + 1
+            cursor = db.execute(
+                """INSERT INTO skill_invocations
+                   (skill_name, skill_version, skill_content_hash, sequence_no,
+                    run_id, task_id, task_attempt, agent_name, task_objective,
+                    input_context, status, started_at, review_batch,
+                    execution_summary, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    skill_name, skill_content_hash[:12], skill_content_hash,
+                    sequence_no, run_id, task_id, task_attempt, agent_name,
+                    task_objective,
+                    json.dumps(input_context, ensure_ascii=False, default=str),
+                    SkillInvocationStatus.PENDING, now.isoformat(), review_batch,
+                    "{}", now.isoformat(),
+                ),
+            )
+            saved = db.execute(
+                "SELECT * FROM skill_invocations WHERE id = ?",
+                (cursor.lastrowid,),
+            ).fetchone()
+        return self._skill_invocation_from_row(saved)
+
+    def finalize_skill_invocations(
+        self,
+        *,
+        run_id: str,
+        task_id: str,
+        task_attempt: int,
+        status: SkillInvocationStatus,
+        output: str | None,
+        error_type: str | None = None,
+        error_message: str | None = None,
+    ) -> list[SkillInvocation]:
+        """Finalize every skill loaded by one task attempt exactly once."""
+        completed = utc_now()
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                """SELECT * FROM skill_invocations
+                   WHERE run_id = ? AND task_id = ? AND task_attempt = ?
+                     AND completed_at IS NULL ORDER BY id""",
+                (run_id, task_id, task_attempt),
+            ).fetchall()
+            for row in rows:
+                summary = self._skill_execution_summary(
+                    db, row, completed_at=completed, final_status=status
+                )
+                db.execute(
+                    """UPDATE skill_invocations
+                       SET output = ?, status = ?, error_type = ?, error_message = ?,
+                           completed_at = ?, execution_summary = ?
+                       WHERE id = ? AND completed_at IS NULL""",
+                    (
+                        output, status, error_type, error_message,
+                        completed.isoformat(),
+                        json.dumps(summary, ensure_ascii=False, default=str), row["id"],
+                    ),
+                )
+            ids = [row["id"] for row in rows]
+            saved = (
+                db.execute(
+                    f"SELECT * FROM skill_invocations WHERE id IN ({','.join('?' for _ in ids)}) ORDER BY id",
+                    ids,
+                ).fetchall()
+                if ids else []
+            )
+        return [self._skill_invocation_from_row(row) for row in saved]
+
+    @staticmethod
+    def _skill_execution_summary(
+        db: sqlite3.Connection,
+        invocation: sqlite3.Row,
+        *,
+        completed_at: datetime,
+        final_status: SkillInvocationStatus,
+    ) -> dict:
+        tool_rows = db.execute(
+            """SELECT tool_name, arguments, error_type, error_message
+               FROM tool_calls WHERE run_id = ? AND task_id = ? AND attempt = ?
+               ORDER BY id""",
+            (
+                invocation["run_id"], invocation["task_id"],
+                invocation["task_attempt"],
+            ),
+        ).fetchall()
+        llm_calls = db.execute(
+            """SELECT COUNT(*) FROM llm_calls
+               WHERE run_id = ? AND task_id = ? AND started_at >= ?""",
+            (
+                invocation["run_id"], invocation["task_id"],
+                invocation["started_at"],
+            ),
+        ).fetchone()[0]
+        artifacts = db.execute(
+            """SELECT name, path, summary FROM artifacts
+               WHERE run_id = ? AND task_id = ? ORDER BY created_at, id""",
+            (invocation["run_id"], invocation["task_id"]),
+        ).fetchall()
+        failures = [
+            {
+                "tool": row["tool_name"],
+                "error_type": row["error_type"],
+                "error_message": row["error_message"],
+            }
+            for row in tool_rows if row["error_type"]
+        ]
+        load_count = sum(
+            1 for row in tool_rows
+            if row["tool_name"] == "load_skill"
+            and json.loads(row["arguments"]).get("name") == invocation["skill_name"]
+        )
+        started = datetime.fromisoformat(invocation["started_at"])
+        return {
+            "llm_calls": int(llm_calls),
+            "tool_calls": len(tool_rows),
+            "tool_errors": len(failures),
+            "important_tool_failures": failures[:10],
+            "repeated_skill_loads": max(0, load_count - 1),
+            "retries": max(0, int(invocation["task_attempt"]) - 1),
+            "duration_ms": max(0, int((completed_at - started).total_seconds() * 1000)),
+            "artifacts": [dict(row) for row in artifacts],
+            "final_status": str(final_status),
+        }
+
+    def create_skill_review(
+        self,
+        *,
+        skill_name: str,
+        batch_no: int,
+        batch_size: int,
+        base_skill_hash: str,
+        base_skill_content: str,
+    ) -> SkillReview:
+        from_sequence = (batch_no - 1) * batch_size + 1
+        to_sequence = batch_no * batch_size
+        now = utc_now()
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                """INSERT OR IGNORE INTO skill_reviews
+                   (skill_name, batch_no, from_sequence, to_sequence,
+                    base_skill_hash, base_skill_content, review_report, status,
+                    created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    skill_name, batch_no, from_sequence, to_sequence,
+                    base_skill_hash, base_skill_content, "{}",
+                    SkillReviewStatus.PENDING, now.isoformat(),
+                ),
+            )
+            row = db.execute(
+                "SELECT * FROM skill_reviews WHERE skill_name = ? AND batch_no = ?",
+                (skill_name, batch_no),
+            ).fetchone()
+        return self._skill_review_from_row(row)
+
+    def claim_ready_skill_review(
+        self, skill_name: str, *, batch_size: int = 10
+    ) -> SkillReview | None:
+        """Atomically claim the oldest exact, complete, non-overlapping batch."""
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            reviews = db.execute(
+                """SELECT * FROM skill_reviews WHERE skill_name = ?
+                   AND status IN (?, ?) ORDER BY batch_no""",
+                (
+                    skill_name, SkillReviewStatus.PENDING,
+                    SkillReviewStatus.FAILED,
+                ),
+            ).fetchall()
+            selected = None
+            for review in reviews:
+                count = db.execute(
+                    """SELECT COUNT(*) FROM skill_invocations
+                       WHERE skill_name = ? AND sequence_no BETWEEN ? AND ?
+                         AND completed_at IS NOT NULL""",
+                    (
+                        skill_name, review["from_sequence"], review["to_sequence"],
+                    ),
+                ).fetchone()[0]
+                if int(count) == batch_size:
+                    selected = review
+                    break
+            if selected is None:
+                return None
+            changed = db.execute(
+                """UPDATE skill_reviews SET status = ?, error_message = NULL
+                   WHERE id = ? AND status IN (?, ?)""",
+                (
+                    SkillReviewStatus.REVIEWING, selected["id"],
+                    SkillReviewStatus.PENDING, SkillReviewStatus.FAILED,
+                ),
+            ).rowcount
+            if changed != 1:
+                return None
+            row = db.execute(
+                "SELECT * FROM skill_reviews WHERE id = ?", (selected["id"],)
+            ).fetchone()
+        return self._skill_review_from_row(row)
+
+    def finish_skill_review(
+        self,
+        review_id: int,
+        *,
+        status: SkillReviewStatus,
+        decision: SkillReviewDecision | None,
+        review_report: dict,
+        candidate_skill_content: str | None = None,
+        candidate_skill_hash: str | None = None,
+        error_message: str | None = None,
+        applied: bool = False,
+    ) -> SkillReview:
+        applied_at = utc_now().isoformat() if applied else None
+        with self._connection() as db:
+            db.execute(
+                """UPDATE skill_reviews SET status = ?, decision = ?,
+                   review_report = ?, candidate_skill_content = ?,
+                   candidate_skill_hash = ?, error_message = ?, applied_at = ?
+                   WHERE id = ?""",
+                (
+                    status, decision,
+                    json.dumps(review_report, ensure_ascii=False, default=str),
+                    candidate_skill_content, candidate_skill_hash, error_message,
+                    applied_at, review_id,
+                ),
+            )
+            row = db.execute(
+                "SELECT * FROM skill_reviews WHERE id = ?", (review_id,)
+            ).fetchone()
+        return self._skill_review_from_row(row)
+
+    def list_skill_invocations(
+        self, skill_name: str | None = None
+    ) -> list[SkillInvocation]:
+        query = "SELECT * FROM skill_invocations"
+        params: tuple = ()
+        if skill_name is not None:
+            query += " WHERE skill_name = ?"
+            params = (skill_name,)
+        query += " ORDER BY skill_name, sequence_no"
+        with self._connection() as db:
+            rows = db.execute(query, params).fetchall()
+        return [self._skill_invocation_from_row(row) for row in rows]
+
+    def list_skill_reviews(self, skill_name: str | None = None) -> list[SkillReview]:
+        query = "SELECT * FROM skill_reviews"
+        params: tuple = ()
+        if skill_name is not None:
+            query += " WHERE skill_name = ?"
+            params = (skill_name,)
+        query += " ORDER BY skill_name, batch_no"
+        with self._connection() as db:
+            rows = db.execute(query, params).fetchall()
+        return [self._skill_review_from_row(row) for row in rows]
+
+    def skill_stats(self) -> list[dict]:
+        with self._connection() as db:
+            rows = db.execute(
+                """SELECT i.skill_name, COUNT(*) AS calls,
+                          (SELECT COUNT(*) FROM skill_reviews r
+                           WHERE r.skill_name = i.skill_name
+                             AND r.status IN (?, ?, ?)) AS reviews
+                   FROM skill_invocations i
+                   GROUP BY i.skill_name ORDER BY i.skill_name""",
+                (
+                    SkillReviewStatus.ACCEPTED, SkillReviewStatus.REJECTED,
+                    SkillReviewStatus.FAILED,
+                ),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def add_memory(
         self, memory_type: MemoryType, content: str, metadata: dict | None = None
     ) -> MemoryRecord:
@@ -1150,4 +1503,48 @@ class SQLiteTaskRepository:
             important_facts=json.loads(row["important_facts"]),
             constraints=json.loads(row["constraints_json"]),
             created_at=datetime.fromisoformat(row["created_at"]),
+        )
+
+    @staticmethod
+    def _skill_invocation_from_row(row: sqlite3.Row) -> SkillInvocation:
+        return SkillInvocation(
+            id=row["id"], skill_name=row["skill_name"],
+            skill_version=row["skill_version"],
+            skill_content_hash=row["skill_content_hash"],
+            sequence_no=row["sequence_no"], run_id=row["run_id"],
+            task_id=row["task_id"], task_attempt=row["task_attempt"],
+            agent_name=row["agent_name"], task_objective=row["task_objective"],
+            input_context=json.loads(row["input_context"]), output=row["output"],
+            status=SkillInvocationStatus(row["status"]),
+            error_type=row["error_type"], error_message=row["error_message"],
+            started_at=datetime.fromisoformat(row["started_at"]),
+            completed_at=(
+                datetime.fromisoformat(row["completed_at"])
+                if row["completed_at"] else None
+            ),
+            review_batch=row["review_batch"],
+            execution_summary=json.loads(row["execution_summary"]),
+            created_at=datetime.fromisoformat(row["created_at"]),
+        )
+
+    @staticmethod
+    def _skill_review_from_row(row: sqlite3.Row) -> SkillReview:
+        return SkillReview(
+            id=row["id"], skill_name=row["skill_name"], batch_no=row["batch_no"],
+            from_sequence=row["from_sequence"], to_sequence=row["to_sequence"],
+            base_skill_hash=row["base_skill_hash"],
+            base_skill_content=row["base_skill_content"],
+            review_report=json.loads(row["review_report"]),
+            decision=(
+                SkillReviewDecision(row["decision"]) if row["decision"] else None
+            ),
+            candidate_skill_content=row["candidate_skill_content"],
+            candidate_skill_hash=row["candidate_skill_hash"],
+            status=SkillReviewStatus(row["status"]),
+            error_message=row["error_message"],
+            created_at=datetime.fromisoformat(row["created_at"]),
+            applied_at=(
+                datetime.fromisoformat(row["applied_at"])
+                if row["applied_at"] else None
+            ),
         )

@@ -82,6 +82,28 @@ Skill 表示“如何做”，Tool 表示“实际执行”。启动时 Skill Re
 
 内置 Skill 为 `code-review`、`document-summary`、`research`。内置 Tool 为 `load_skill`、`list_directory`、`read_file`、`write_file`、`search_files`、`grep`、`apply_patch` 和 `run_command`。
 
+### Skill self-evolution
+
+每次 `load_skill` 成功后，Runtime 会按
+`(skill_name, run_id, task_id, attempt)` 幂等记录一次 Skill invocation，并在
+Task 进入终态后补齐最终输出、错误、Artifact 摘要及精简执行统计。每个 Skill
+使用独立、持久化且单调递增的序号；严格按 `1-10`、`11-20` 等不重叠区间，
+每十次完整调用创建一次 Review。
+
+Review 复用 reviewer Profile 和配置的 LLM Provider，通过严格 JSON Schema
+比较十次真实执行。`KEEP` 不改变文件；`UPDATE` 必须提供多条 invocation
+evidence，并经过 frontmatter、名称、正文、体积和任务数据泄漏检查。通过 gate
+后，旧版归档到 `.workchestra/skill_evolution/<skill>/versions/`，Review 保存到
+`reviews/`，候选版本使用原子替换并由全新 Registry 重载；失败时自动回滚。
+整个流程是旁路能力，记录、Review 或更新失败均不会改变原 Task 状态。
+
+```bash
+workchestra skill stats
+workchestra skill history research
+workchestra skill invocations research
+workchestra skill review research --provider deepseek
+```
+
 所有 Tool 共享统一 schema、Profile 权限检查和调用入口。即使模型虚构或越权调用，也只会得到结构化错误 observation。
 
 ## Sandbox
@@ -264,7 +286,7 @@ SWE-bench Verified 随机 20 题的评分口径、逐题失败根因、模型/�
 python -m pytest
 ```
 
-当前 93 项测试覆盖前述全部 Runtime 行为，以及协议安全的 Stage Context 压缩、Tool 去重/单轮与任务级预算/observation 截断、Coding 完成门禁与 Patch/Test 阶段预算、SWE-bench 基础设施故障分类、DeepSeek JSON/思考工具协议、网络重试/错误脱敏与 `.env` 配置、Agent 缺口声明的证据约束、Memory CRUD/关键词召回、Instruction 独立注入、MCP Tool 适配、Replan 环检测零写入、成功任务不可修改、自动 LeadAgent 重规划闭环，以及 Document/Research 并行生成报告的端到端流程。
+当前 104 项测试覆盖前述全部 Runtime 行为，以及协议安全的 Stage Context 压缩、Tool 去重/单轮与任务级预算/observation 截断、Coding 完成门禁与 Patch/Test 阶段预算、Skill invocation 幂等计数、严格 Review 批次、结构化 Reviewer、版本更新与回滚、SWE-bench 基础设施故障分类、DeepSeek JSON/思考工具协议、网络重试/错误脱敏与 `.env` 配置、Agent 缺口声明的证据约束、Memory CRUD/关键词召回、Instruction 独立注入、MCP Tool 适配、Replan 环检测零写入、成功任务不可修改、自动 LeadAgent 重规划闭环，以及 Document/Research 并行生成报告的端到端流程。
 
 ## Roadmap boundaries
 

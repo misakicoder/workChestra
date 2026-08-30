@@ -13,6 +13,11 @@ from workchestra.core.models import (
     Plan,
     RunRecord,
     RunStatus,
+    SkillInvocation,
+    SkillInvocationStatus,
+    SkillReview,
+    SkillReviewDecision,
+    SkillReviewStatus,
     Task,
     TaskRun,
     TaskStatus,
@@ -74,6 +79,37 @@ class TaskRepository(Protocol):
     def add_instruction(self, content: str) -> UserInstruction: ...
     def list_instructions(self) -> list[UserInstruction]: ...
     def delete_instruction(self, instruction_id: int) -> bool: ...
+    def create_skill_invocation(
+        self, *, skill_name: str, skill_content_hash: str, run_id: str,
+        task_id: str, task_attempt: int, agent_name: str,
+        task_objective: str, input_context: dict, batch_size: int = 10,
+    ) -> SkillInvocation: ...
+    def finalize_skill_invocations(
+        self, *, run_id: str, task_id: str, task_attempt: int,
+        status: SkillInvocationStatus, output: str | None,
+        error_type: str | None = None, error_message: str | None = None,
+    ) -> list[SkillInvocation]: ...
+    def create_skill_review(
+        self, *, skill_name: str, batch_no: int, batch_size: int,
+        base_skill_hash: str, base_skill_content: str,
+    ) -> SkillReview: ...
+    def claim_ready_skill_review(
+        self, skill_name: str, *, batch_size: int = 10,
+    ) -> SkillReview | None: ...
+    def finish_skill_review(
+        self, review_id: int, *, status: SkillReviewStatus,
+        decision: SkillReviewDecision | None, review_report: dict,
+        candidate_skill_content: str | None = None,
+        candidate_skill_hash: str | None = None,
+        error_message: str | None = None, applied: bool = False,
+    ) -> SkillReview: ...
+    def list_skill_invocations(
+        self, skill_name: str | None = None,
+    ) -> list[SkillInvocation]: ...
+    def list_skill_reviews(
+        self, skill_name: str | None = None,
+    ) -> list[SkillReview]: ...
+    def skill_stats(self) -> list[dict]: ...
     def apply_replan(
         self, run_id: str, plan: Plan, *, new_ids: set[str],
         cancel_ids: set[str], reset_ids: set[str]
