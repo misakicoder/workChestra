@@ -3,7 +3,12 @@ import asyncio
 import pytest
 
 from workchestra.agents.profiles import AgentProfile, AgentProfileRegistry
-from workchestra.agents.runtime import AgentIterationLimitError, AgentRuntime
+from workchestra.agents.profiles import builtin_profiles
+from workchestra.agents.runtime import (
+    AgentCompletionRequirementError,
+    AgentIterationLimitError,
+    AgentRuntime,
+)
 from workchestra.core.models import Task
 from workchestra.llm.mock import MockLLMProvider
 from workchestra.llm.models import LLMResponse, ToolCall
@@ -42,6 +47,16 @@ def add_tool() -> FunctionTool:
         },
         function=lambda a, b: a + b,
     )
+
+
+def test_coding_profile_prioritizes_a_patch_despite_verification_failures() -> None:
+    prompt = builtin_profiles().get("coding").system_prompt
+
+    assert "apply the patch before" in prompt
+    assert "verification uncertainty" in prompt
+    assert "suggested in an issue as hypotheses" in prompt
+    assert "derive boundary inputs" in prompt
+    assert "re-read the changed function in context" in prompt
 
 
 def test_react_loop_executes_tool_then_returns_final_result() -> None:
@@ -116,7 +131,7 @@ def test_agent_iteration_limit_stops_infinite_tool_loop() -> None:
     call = LLMResponse(
         tool_calls=[ToolCall(id="repeat", name="add", arguments={"a": 1, "b": 1})]
     )
-    provider = MockLLMProvider([call, call])
+    provider = MockLLMProvider([call, call, call])
     runtime = AgentRuntime(
         provider,
         profile_registry(["add"]),
@@ -125,6 +140,48 @@ def test_agent_iteration_limit_stops_infinite_tool_loop() -> None:
     )
 
     with pytest.raises(AgentIterationLimitError):
+        asyncio.run(runtime.execute(task(), 1))
+
+    assert provider.calls[-1][2] == []
+    assert provider.calls[-1][1][-1].content.startswith(
+        "The working-iteration budget is exhausted."
+    )
+
+
+def test_iteration_limit_reserves_a_tool_free_final_response() -> None:
+    call = LLMResponse(
+        tool_calls=[ToolCall(id="repeat", name="add", arguments={"a": 1, "b": 1})]
+    )
+    provider = MockLLMProvider([call, call, LLMResponse(content="Patch ready; tests pass.")])
+    runtime = AgentRuntime(
+        provider,
+        profile_registry(["add"]),
+        ToolRegistry([add_tool()]),
+        max_iterations=2,
+    )
+
+    result = asyncio.run(runtime.execute(task(), 1))
+
+    assert result.output == "Patch ready; tests pass."
+    assert result.metadata == {
+        "profile": "test",
+        "tool_calls": 2,
+        "iteration_limit_reached": True,
+    }
+    assert provider.calls[-1][2] == []
+
+
+def test_unparsed_tool_protocol_is_not_accepted_as_a_final_answer() -> None:
+    provider = MockLLMProvider([
+        LLMResponse(content='<｜｜DSML｜｜tool_calls><invoke name="add">')
+    ])
+    runtime = AgentRuntime(
+        provider,
+        profile_registry(["add"]),
+        ToolRegistry([add_tool()]),
+    )
+
+    with pytest.raises(AgentIterationLimitError, match="unparsed tool call"):
         asyncio.run(runtime.execute(task(), 1))
 
 
@@ -263,3 +320,110 @@ def test_calls_beyond_total_tool_budget_are_not_executed() -> None:
 
     assert executions == [1]
     assert "TotalToolCallLimitExceeded" in provider.calls[1][1][-1].content
+
+
+def test_completion_gate_reserves_mutation_then_successful_validation() -> None:
+    mutate = FunctionTool(
+        name="mutate",
+        description="Change code",
+        input_schema={"type": "object"},
+        function=lambda: {"changed": True},
+    )
+    validate = FunctionTool(
+        name="validate",
+        description="Run tests",
+        input_schema={"type": "object"},
+        function=lambda: {"exit_code": 0},
+    )
+    provider = MockLLMProvider([
+        LLMResponse(tool_calls=[ToolCall(id="patch", name="mutate")]),
+        LLMResponse(tool_calls=[ToolCall(id="test", name="validate")]),
+        LLMResponse(content="Implemented and verified."),
+    ])
+    runtime = AgentRuntime(
+        provider,
+        profile_registry(["mutate", "validate"]),
+        ToolRegistry([mutate, validate]),
+        max_total_tool_calls=4,
+        completion_required_tool_groups={
+            "production change": {"mutate"},
+            "successful validation": {"validate"},
+        },
+        zero_exit_required_tools={"validate"},
+        completion_reserve_tool_calls=4,
+    )
+
+    result = asyncio.run(runtime.execute(task(), 1))
+
+    assert [tool.name for tool in provider.calls[0][2]] == ["mutate"]
+    assert [tool.name for tool in provider.calls[1][2]] == ["validate"]
+    assert result.metadata["completion_requirements"] == {
+        "production change": True,
+        "successful validation": True,
+    }
+
+
+def test_completion_gate_rejects_text_after_failing_validation() -> None:
+    validate = FunctionTool(
+        name="validate",
+        description="Run tests",
+        input_schema={"type": "object"},
+        function=lambda: {"exit_code": 1},
+    )
+    provider = MockLLMProvider([
+        LLMResponse(tool_calls=[ToolCall(id="test", name="validate")]),
+        LLMResponse(content="Tests failed, but I am done."),
+        LLMResponse(content="Final summary."),
+    ])
+    runtime = AgentRuntime(
+        provider,
+        profile_registry(["validate"]),
+        ToolRegistry([validate]),
+        max_iterations=2,
+        completion_required_tool_groups={"successful validation": {"validate"}},
+        zero_exit_required_tools={"validate"},
+    )
+
+    with pytest.raises(AgentCompletionRequirementError, match="successful validation"):
+        asyncio.run(runtime.execute(task(), 1))
+
+    assert "Completion rejected" in provider.calls[-1][1][-2].content
+
+
+def test_code_change_invalidates_earlier_successful_validation() -> None:
+    validate = FunctionTool(
+        name="validate",
+        description="Run tests",
+        input_schema={"type": "object"},
+        function=lambda: {"exit_code": 0},
+    )
+    mutate = FunctionTool(
+        name="mutate",
+        description="Change code",
+        input_schema={"type": "object"},
+        function=lambda: {"changed": True},
+    )
+    provider = MockLLMProvider([
+        LLMResponse(tool_calls=[ToolCall(id="before", name="validate")]),
+        LLMResponse(tool_calls=[ToolCall(id="patch", name="mutate")]),
+        LLMResponse(content="Done without retesting."),
+        LLMResponse(tool_calls=[ToolCall(id="after", name="validate")]),
+        LLMResponse(content="Done after retesting."),
+    ])
+    runtime = AgentRuntime(
+        provider,
+        profile_registry(["mutate", "validate"]),
+        ToolRegistry([mutate, validate]),
+        max_iterations=5,
+        completion_required_tool_groups={
+            "production change": {"mutate"},
+            "successful validation": {"validate"},
+        },
+        zero_exit_required_tools={"validate"},
+        completion_invalidation_tools={"mutate"},
+    )
+
+    result = asyncio.run(runtime.execute(task(), 1))
+
+    assert result.output == "Done after retesting."
+    assert "Completion rejected" in provider.calls[3][1][-1].content

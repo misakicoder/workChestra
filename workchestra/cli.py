@@ -17,6 +17,7 @@ from workchestra.demos.coding import (
 )
 from workchestra.demos.document import DocumentDemoResponder, document_demo_plan
 from workchestra.core.models import MemoryType, RunStatus
+from workchestra.conversation import ConversationSession, final_output
 from workchestra.llm.mock import MockLLMProvider
 from workchestra.llm.models import LLMResponse
 from workchestra.llm.openai_compatible import OpenAICompatibleProvider
@@ -28,7 +29,11 @@ from workchestra.skills import LoadSkillTool, SkillRegistry, SkillRuntime
 from workchestra.tools.local import local_tools
 from workchestra.tools.registry import ToolRegistry
 
-app = typer.Typer(help="Workchestra multi-agent task execution platform")
+app = typer.Typer(
+    help="Workchestra multi-agent task execution platform",
+    invoke_without_command=True,
+    no_args_is_help=False,
+)
 artifact_app = typer.Typer(help="Inspect persisted artifacts")
 skill_app = typer.Typer(help="Inspect progressively loaded skills")
 demo_app = typer.Typer(help="Run deterministic end-to-end demos")
@@ -94,6 +99,142 @@ def _runtime(
         memory=KeywordMemoryRetriever(repository),
         instructions=repository,
     )
+
+
+def _online_provider(provider: str):
+    if provider == "openai":
+        return OpenAICompatibleProvider.from_env()
+    if provider == "deepseek":
+        return OpenAICompatibleProvider.from_deepseek_env()
+    raise ValueError("provider must be 'openai' or 'deepseek'")
+
+
+def _interactive_providers(provider: str):
+    if provider == "mock":
+        planner = MockLLMProvider(responder=lambda _messages, _tools: LLMResponse(
+            content=demo_plan().model_dump_json()
+        ))
+        worker = MockLLMProvider(responder=lambda messages, _: LLMResponse(
+            content=f"Completed: {messages[-1].content.splitlines()[0]}"
+        ))
+        return planner, worker
+    online = _online_provider(provider)
+    return online, online
+
+
+def _chat(provider: str) -> None:
+    try:
+        planner_provider, worker_provider = _interactive_providers(provider)
+    except ValueError as error:
+        console.print(f"[red]Configuration error:[/red] {error}")
+        raise typer.Exit(code=2) from error
+
+    repository = _repository()
+    service = WorkchestraService(repository)
+    profiles = builtin_profiles()
+    lead = LeadAgent(planner_provider, profiles)
+    worker = _runtime(repository, service, worker_provider, profiles)
+    session = ConversationSession()
+
+    console.print("[bold cyan]Workchestra[/bold cyan]  [dim]multi-agent workspace[/dim]")
+    console.print(f"[dim]provider: {provider} · cwd: {Path.cwd()}[/dim]")
+    console.print("[dim]输入任务开始对话；/help 查看命令，/exit 退出。[/dim]\n")
+
+    while True:
+        try:
+            message = console.input("[bold green]›[/bold green] ").strip()
+        except (EOFError, KeyboardInterrupt):
+            console.print("\n[dim]Bye.[/dim]")
+            return
+        if not message:
+            continue
+        if message in {"/exit", "/quit"}:
+            console.print("[dim]Bye.[/dim]")
+            return
+        if message == "/help":
+            console.print(
+                "[bold]/help[/bold] 显示帮助  "
+                "[bold]/history[/bold] 查看本轮会话  "
+                "[bold]/clear[/bold] 清空上下文  "
+                "[bold]/exit[/bold] 退出"
+            )
+            continue
+        if message == "/clear":
+            session.clear()
+            console.print("[dim]Conversation context cleared.[/dim]")
+            continue
+        if message == "/history":
+            if not session.turns:
+                console.print("[dim]No conversation history.[/dim]")
+            for index, turn in enumerate(session.turns, 1):
+                console.print(
+                    f"[dim]{index}.[/dim] {turn.user} "
+                    f"[dim]({turn.run_id})[/dim]"
+                )
+            continue
+        if message.startswith("/"):
+            console.print("[yellow]Unknown command. Use /help.[/yellow]")
+            continue
+
+        objective = session.objective(message)
+        created_run: list[str] = []
+        console.print("[dim]Planning and executing…[/dim]")
+        try:
+            run_id, status, _plan = asyncio.run(service.plan_and_execute(
+                objective,
+                lead,
+                worker,
+                on_run_created=created_run.append,
+            ))
+        except KeyboardInterrupt:
+            if created_run:
+                console.print(
+                    "\n[yellow]Execution stopped safely.[/yellow] Resume with: "
+                    f"workchestra resume {created_run[0]} --provider {provider}"
+                )
+            else:
+                console.print("\n[yellow]Request cancelled.[/yellow]")
+            continue
+        except Exception as error:
+            console.print(f"[red]Request failed:[/red] {error}")
+            continue
+
+        if status is RunStatus.SUCCEEDED:
+            answer = final_output(repository, run_id)
+            console.print("\n[bold cyan]Workchestra[/bold cyan]")
+            console.print(answer, markup=False)
+            console.print(f"[dim]run: {run_id}[/dim]\n")
+            session.add(message, answer, run_id)
+        else:
+            console.print(f"[red]Run {run_id} ended with {status}.[/red]")
+
+
+@app.callback()
+def main(
+    ctx: typer.Context,
+    provider: str = typer.Option(
+        "deepseek", "--provider", "-p",
+        help="Provider for interactive mode: mock, openai, or deepseek",
+    ),
+) -> None:
+    """Launch interactive mode when no subcommand is supplied."""
+    if ctx.invoked_subcommand is None:
+        if provider not in {"mock", "openai", "deepseek"}:
+            raise typer.BadParameter("must be 'mock', 'openai', or 'deepseek'")
+        _chat(provider)
+
+
+@app.command("chat")
+def chat_command(
+    provider: str = typer.Option(
+        "deepseek", "--provider", "-p",
+        help="LLM provider: mock, openai, or deepseek",
+    ),
+) -> None:
+    """Start an interactive multi-turn conversation."""
+    if provider not in {"mock", "openai", "deepseek"}:
+        raise typer.BadParameter("must be 'mock', 'openai', or 'deepseek'")
+    _chat(provider)
 
 
 @app.command("run")

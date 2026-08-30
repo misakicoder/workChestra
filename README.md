@@ -175,6 +175,22 @@ python -m pip install -e '.[dev]'
 
 ## CLI demo
 
+直接启动会进入类似 Codex 的多轮交互模式：
+
+```bash
+workchestra
+# 或显式选择 Provider
+workchestra --provider deepseek
+workchestra chat --provider openai
+```
+
+同一进程内的后续输入会自动携带最近对话上下文。交互命令包括
+`/help`、`/history`、`/clear` 和 `/exit`；每轮任务仍会生成独立、可恢复的
+run，并显示对应的 run id。默认使用 DeepSeek，也可通过 `--provider` 选择
+OpenAI 或离线 Mock。
+
+原有的一次性执行方式继续保留：
+
 ```bash
 workchestra run demo --provider mock
 ```
@@ -242,11 +258,13 @@ workchestra demo coding
 
 ## Tests
 
+SWE-bench Verified 随机 20 题的评分口径、逐题失败根因、模型/工程归因和本轮修正见 [失败复盘](docs/swebench-random20-postmortem.md)。
+
 ```bash
 python -m pytest
 ```
 
-当前 73 项测试覆盖前述全部 Runtime 行为，以及协议安全的 Stage Context 压缩、Tool 去重/单轮与任务级预算/observation 截断、DeepSeek JSON/思考工具协议、网络重试/错误脱敏与 `.env` 配置、Agent 缺口声明的证据约束、Memory CRUD/关键词召回、Instruction 独立注入、MCP Tool 适配、Replan 环检测零写入、成功任务不可修改、自动 LeadAgent 重规划闭环，以及 Document/Research 并行生成报告的端到端流程。
+当前 93 项测试覆盖前述全部 Runtime 行为，以及协议安全的 Stage Context 压缩、Tool 去重/单轮与任务级预算/observation 截断、Coding 完成门禁与 Patch/Test 阶段预算、SWE-bench 基础设施故障分类、DeepSeek JSON/思考工具协议、网络重试/错误脱敏与 `.env` 配置、Agent 缺口声明的证据约束、Memory CRUD/关键词召回、Instruction 独立注入、MCP Tool 适配、Replan 环检测零写入、成功任务不可修改、自动 LeadAgent 重规划闭环，以及 Document/Research 并行生成报告的端到端流程。
 
 ## Roadmap boundaries
 

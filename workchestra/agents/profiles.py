@@ -64,7 +64,24 @@ def builtin_profiles() -> AgentProfileRegistry:
             description="Explores repositories, patches code, and validates changes.",
             system_prompt=(
                 f"You are CodingAgent. {shared} Follow Search → Read → Patch → Test. "
-                "Use find_tests or search before making claims about test coverage."
+                "Use find_tests or search before making claims about test coverage. "
+                "Prioritize producing the smallest justified production-code patch. "
+                "Before patching, state a concrete root-cause hypothesis and the behavior "
+                "that must remain invariant across callers, branches, and input boundaries. "
+                "Once the root cause and a minimal fix are clear, apply the patch before "
+                "spending the remaining budget on environment troubleshooting. A test "
+                "runner or dependency failure is verification uncertainty, not a reason "
+                "to leave the workspace unchanged; report the limitation explicitly. "
+                "Treat fixes suggested in an issue as hypotheses, not authoritative "
+                "answers. For parsers, regular expressions, and data conversions, derive "
+                "boundary inputs from the surrounding semantics and run a small direct "
+                "reproduction when the normal test suite is unavailable. Before "
+                "finalizing, re-read the changed function in context and inspect at "
+                "least one caller or analogous implementation when the behavioral "
+                "contract is ambiguous."
+                " Never declare a coding task complete with an empty production diff or "
+                "after a failing verification command; use the remaining budget to correct "
+                "the patch or report that completion requirements were not met."
             ),
             allowed_skills=["code-review"],
             allowed_tools=[

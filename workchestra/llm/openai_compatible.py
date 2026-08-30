@@ -53,6 +53,10 @@ class OpenAICompatibleProvider(LLMProvider):
         api_key = os.getenv("OPENAI_API_KEY", "")
         model = os.getenv("OPENAI_MODEL", "")
         if not api_key or not model:
+            _load_dotenv(_project_dotenv_path())
+            api_key = os.getenv("OPENAI_API_KEY", "")
+            model = os.getenv("OPENAI_MODEL", "")
+        if not api_key or not model:
             raise ValueError("OPENAI_API_KEY and OPENAI_MODEL are required")
         return cls(
             api_key=api_key,
@@ -64,6 +68,9 @@ class OpenAICompatibleProvider(LLMProvider):
     def from_deepseek_env(cls) -> OpenAICompatibleProvider:
         _load_dotenv()
         api_key = os.getenv("DEEPSEEK_API_KEY") or os.getenv("OPENAI_API_KEY", "")
+        if not api_key:
+            _load_dotenv(_project_dotenv_path())
+            api_key = os.getenv("DEEPSEEK_API_KEY") or os.getenv("OPENAI_API_KEY", "")
         if not api_key:
             raise ValueError("DEEPSEEK_API_KEY or OPENAI_API_KEY is required")
         return cls(
@@ -250,3 +257,8 @@ def _load_dotenv(path: Path | None = None) -> None:
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
         os.environ.setdefault(key, value)
+
+
+def _project_dotenv_path() -> Path:
+    """Return the source-project config used by the editable CLI installation."""
+    return Path(__file__).resolve().parents[2] / ".env"

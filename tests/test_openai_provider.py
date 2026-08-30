@@ -173,6 +173,25 @@ def test_deepseek_env_has_compatible_defaults(tmp_path, monkeypatch: pytest.Monk
     assert provider.base_url == "https://api.deepseek.com/v1"
 
 
+def test_deepseek_env_falls_back_to_installation_project(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import workchestra.llm.openai_compatible as provider_module
+
+    fallback = tmp_path / "installation.env"
+    fallback.write_text("DEEPSEEK_API_KEY=installation-secret\n", encoding="utf-8")
+    working_directory = tmp_path / "other-project"
+    working_directory.mkdir()
+    monkeypatch.chdir(working_directory)
+    for name in ("OPENAI_API_KEY", "DEEPSEEK_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(provider_module, "_project_dotenv_path", lambda: fallback)
+
+    provider = OpenAICompatibleProvider.from_deepseek_env()
+
+    assert provider.api_key == "installation-secret"
+
+
 def test_http_error_exposes_provider_detail_without_request_secret() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(400, json={
