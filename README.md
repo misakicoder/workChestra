@@ -1,5 +1,7 @@
 # Workchestra
 
+Workchestra 是一个将复杂任务自动拆解为多智能体协作流程，并支持并行执行、失败恢复、全程审计和成果交付的平台。
+
 Workchestra 是面向办公、知识工作与研发场景的多智能体任务执行平台。系统由 LeadAgent 规划任务 DAG，再由确定性的 Runtime 调度共享运行时的 Worker Agent。Coding Agent 只是其中一种 Worker，而不是平台本身。
 
 当前仓库已完成 **Phase 1–6**：确定性 DAG、共享 Agent Runtime、Workspace/Artifact/Recovery、渐进式 Skill、Sandbox/Trace、Coding Agent，以及 Context/Memory、MCP 抽象和动态增量 Replan。
